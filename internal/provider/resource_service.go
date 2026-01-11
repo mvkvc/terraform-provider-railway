@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/float64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
@@ -67,19 +68,22 @@ type numReplicas struct {
 }
 
 type ServiceResourceModel struct {
-	Id                                 types.String `tfsdk:"id"`
-	Name                               types.String `tfsdk:"name"`
-	ProjectId                          types.String `tfsdk:"project_id"`
-	CronSchedule                       types.String `tfsdk:"cron_schedule"`
-	SourceImage                        types.String `tfsdk:"source_image"`
-	SourceImagePrivateRegistryUsername types.String `tfsdk:"source_image_registry_username"`
-	SourceImagePrivateRegistryPassword types.String `tfsdk:"source_image_registry_password"`
-	SourceRepo                         types.String `tfsdk:"source_repo"`
-	SourceRepoBranch                   types.String `tfsdk:"source_repo_branch"`
-	RootDirectory                      types.String `tfsdk:"root_directory"`
-	ConfigPath                         types.String `tfsdk:"config_path"`
-	Volume                             types.Object `tfsdk:"volume"`
-	Regions                            types.List   `tfsdk:"regions"`
+	Id                                 types.String  `tfsdk:"id"`
+	Name                               types.String  `tfsdk:"name"`
+	ProjectId                          types.String  `tfsdk:"project_id"`
+	CronSchedule                       types.String  `tfsdk:"cron_schedule"`
+	SourceImage                        types.String  `tfsdk:"source_image"`
+	SourceImagePrivateRegistryUsername types.String  `tfsdk:"source_image_registry_username"`
+	SourceImagePrivateRegistryPassword types.String  `tfsdk:"source_image_registry_password"`
+	SourceRepo                         types.String  `tfsdk:"source_repo"`
+	SourceRepoBranch                   types.String  `tfsdk:"source_repo_branch"`
+	RootDirectory                      types.String  `tfsdk:"root_directory"`
+	ConfigPath                         types.String  `tfsdk:"config_path"`
+	Volume                             types.Object  `tfsdk:"volume"`
+	Regions                            types.List    `tfsdk:"regions"`
+	Serverless                         types.Bool    `tfsdk:"serverless"`
+	Vcpus                              types.Float64 `tfsdk:"vcpus"`
+	MemoryGb                           types.Float64 `tfsdk:"memory_gb"`
 }
 
 func (r *ServiceResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -245,6 +249,24 @@ func (r *ServiceResource) Schema(ctx context.Context, req resource.SchemaRequest
 							},
 						},
 					},
+				},
+			},
+			"serverless": schema.BoolAttribute{
+				MarkdownDescription: "Enable serverless mode (scale to zero when idle). Service will sleep after 10 minutes of inactivity.",
+				Optional:            true,
+			},
+			"vcpus": schema.Float64Attribute{
+				MarkdownDescription: "Maximum number of vCPUs to allocate to the service instance. Railway will auto-scale up to this limit based on demand. If not specified, Railway will auto-scale based on your plan's limits.",
+				Optional:            true,
+				Validators: []validator.Float64{
+					float64validator.AtLeast(0.1),
+				},
+			},
+			"memory_gb": schema.Float64Attribute{
+				MarkdownDescription: "Maximum amount of memory in GB to allocate to the service instance. Railway will auto-scale up to this limit based on demand. If not specified, Railway will auto-scale based on your plan's limits.",
+				Optional:            true,
+				Validators: []validator.Float64{
+					float64validator.AtLeast(0.1),
 				},
 			},
 		},
@@ -413,6 +435,14 @@ func (r *ServiceResource) Create(ctx context.Context, req resource.CreateRequest
 			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Unable to connect repo or image to service, got error: %s", err))
 			return
 		}
+	}
+
+	// Update service instance limits if specified
+	err = updateServiceInstanceLimitsIfNeeded(ctx, *r.client, data.ProjectId.ValueString(), data.Id.ValueString(), data)
+
+	if err != nil {
+		resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Unable to update service instance limits, got error: %s", err))
+		return
 	}
 
 	err = getAndBuildServiceInstance(ctx, *r.client, data.ProjectId.ValueString(), data.Id.ValueString(), data)
@@ -624,6 +654,14 @@ func (r *ServiceResource) Update(ctx context.Context, req resource.UpdateRequest
 		resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Unable to update service repo or image connection, got error: %s", err))
 	}
 
+	// Update service instance limits if they changed
+	err = updateServiceInstanceLimitsIfNeeded(ctx, *r.client, data.ProjectId.ValueString(), data.Id.ValueString(), data)
+
+	if err != nil {
+		resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Unable to update service instance limits, got error: %s", err))
+		return
+	}
+
 	err = redeployAllInstances(ctx, *r.client, data.Id.ValueString())
 
 	if err != nil {
@@ -730,6 +768,10 @@ func buildServiceInstanceInput(data *ServiceResourceModel, regionsData *[]Servic
 		instanceInput.RegistryCredentials.Password = data.SourceImagePrivateRegistryPassword.ValueString()
 	}
 
+	if !data.Serverless.IsNull() {
+		instanceInput.SleepApplication = data.Serverless.ValueBoolPointer()
+	}
+
 	return instanceInput
 }
 
@@ -757,6 +799,10 @@ func getAndBuildServiceInstance(ctx context.Context, client graphql.Client, proj
 
 	if response.ServiceInstance.RailwayConfigFile != nil && len(*response.ServiceInstance.RailwayConfigFile) != 0 {
 		data.ConfigPath = types.StringValue(*response.ServiceInstance.RailwayConfigFile)
+	}
+
+	if response.ServiceInstance.SleepApplication != nil {
+		data.Serverless = types.BoolValue(*response.ServiceInstance.SleepApplication)
 	}
 
 	if response.ServiceInstance.Source != nil {
@@ -931,6 +977,45 @@ func redeployAllInstances(ctx context.Context, client graphql.Client, serviceId 
 	}
 
 	tflog.Trace(ctx, "redeployed all service instances")
+
+	return nil
+}
+
+func updateServiceInstanceLimitsIfNeeded(ctx context.Context, client graphql.Client, projectId string, serviceId string, data *ServiceResourceModel) error {
+	// Check if vCPU or memory limits are specified
+	if data.Vcpus.IsNull() && data.MemoryGb.IsNull() {
+		return nil // No limits to update
+	}
+
+	// Get default environment for the project
+	_, environment, err := defaultEnvironmentForProject(ctx, client, projectId)
+	if err != nil {
+		return err
+	}
+
+	// Build the limits update input
+	limitsInput := ServiceInstanceLimitsUpdateInput{
+		EnvironmentId: environment.Id,
+		ServiceId:     serviceId,
+	}
+
+	if !data.Vcpus.IsNull() {
+		vcpus := data.Vcpus.ValueFloat64()
+		limitsInput.VCPUs = &vcpus
+	}
+
+	if !data.MemoryGb.IsNull() {
+		memoryGb := data.MemoryGb.ValueFloat64()
+		limitsInput.MemoryGB = &memoryGb
+	}
+
+	// Update the service instance limits
+	_, err = updateServiceInstanceLimits(ctx, client, limitsInput)
+	if err != nil {
+		return err
+	}
+
+	tflog.Trace(ctx, "updated service instance limits")
 
 	return nil
 }

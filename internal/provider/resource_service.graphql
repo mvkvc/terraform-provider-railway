@@ -38,6 +38,7 @@ mutation updateService(
 # @genqlient(for: "ServiceInstance.rootDirectory", pointer: true)
 # @genqlient(for: "ServiceInstance.railwayConfigFile", pointer: true)
 # @genqlient(for: "ServiceInstance.cronSchedule", pointer: true)
+# @genqlient(for: "ServiceInstance.sleepApplication", pointer: true)
 # @genqlient(for: "ServiceInstance.source", pointer: true)
 # @genqlient(for: "ServiceSource.image", pointer: true)
 # @genqlient(for: "ServiceSource.repo", pointer: true)
@@ -53,6 +54,7 @@ query getServiceInstance(
     rootDirectory
     railwayConfigFile
     cronSchedule
+    sleepApplication
     latestDeployment {
       meta
     }
@@ -106,6 +108,14 @@ mutation updateServiceInstance(
 
 mutation deleteService($id: String!) {
   serviceDelete(id: $id)
+}
+
+# @genqlient(for: "ServiceInstanceLimitsUpdateInput.vCPUs", omitempty: true, pointer: true)
+# @genqlient(for: "ServiceInstanceLimitsUpdateInput.memoryGB", omitempty: true, pointer: true)
+mutation updateServiceInstanceLimits(
+  $input: ServiceInstanceLimitsUpdateInput!
+) {
+  serviceInstanceLimitsUpdate(input: $input)
 }
 
 fragment Volume on Volume {
